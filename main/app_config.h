@@ -1,19 +1,19 @@
 #pragma once
 
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_types.h"
 #include "driver/spi_master.h"
 
 /*
  * 이 파일은 "하드웨어 설정표"입니다.
  * 센서 핀을 바꾸거나, 서보 각도를 바꾸고 싶으면 거의 여기만 수정하면 됩니다.
  *
- * ESP32 보드에 적힌 P21, P22, P5 같은 이름은 ESP-IDF 코드에서
- * GPIO_NUM_21, GPIO_NUM_22, GPIO_NUM_5 처럼 씁니다.
+ * ESP32 보드에 적힌 P21, P22, P5 같은 이름은 ESP-IDF 코드에서 GPIO_NUM_21, GPIO_NUM_22, GPIO_NUM_5 처럼 씁니다.
  */
 
-/* DS3231 RTC는 I2C 통신을 사용합니다. */
-/* I2C_NUM_0은 ESP32 안에 있는 첫 번째 I2C 장치를 쓰겠다는 뜻입니다. */
+/* DS3231 RTC는 I2C 통신을 사용합니다. I2C_NUM_0은 ESP32 안에 있는 첫 번째 I2C 장치를 쓰겠다는 뜻입니다. */
+
+
 #define APP_I2C_PORT              I2C_NUM_0
 /* DS3231의 SDA 선은 ESP32 GPIO21(P21)에 연결합니다. */
 #define APP_I2C_SDA_GPIO          GPIO_NUM_21
@@ -55,3 +55,17 @@
 #define APP_RFID_POLL_MS          200
 /* 스케줄 시간을 몇 ms마다 한 번씩 확인할지 정합니다. 1000ms = 1초입니다. */
 #define APP_SCHEDULE_POLL_MS      1000
+
+/* RTC가 빠졌을 때 같은 경고가 모니터를 도배하지 않도록 제한하는 시간입니다. */
+#define APP_RTC_WARN_INTERVAL_MS  30000
+
+/* Mutex를 무한정 기다리지 않기 위한 제한 시간입니다. */
+#define APP_MUTEX_TIMEOUT_MS      1000
+
+/* Task watchdog 제한 시간입니다. RFID/HCE 통신이 잠깐 느릴 수 있어 넉넉하게 둡니다. */
+#define APP_TASK_WDT_TIMEOUT_MS   10000
+
+/* FreeRTOS task stack 크기입니다. health 명령으로 실제 여유량을 보며 조정합니다. */
+#define APP_SCHEDULE_TASK_STACK   4096
+#define APP_RFID_TASK_STACK       4096
+#define APP_CONSOLE_TASK_STACK    4096

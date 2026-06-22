@@ -8,6 +8,7 @@ idf_component_register(
         "card_profiles.c"
         "nfc_payload.c"
         "schedule.c"
+        "system_health.c"
         "console_commands.c"
     INCLUDE_DIRS
         "."

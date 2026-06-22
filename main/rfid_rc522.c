@@ -50,6 +50,11 @@
 /* Android HCE 서비스가 등록해야 하는 AID입니다. mobile 문서와 반드시 같아야 합니다. */
 static const uint8_t WBEE_HCE_AID[] = {0xF0, 0x57, 0x42, 0x45, 0x45};
 
+/* ESP32가 폰으로 처리 결과를 되돌려줄 때 쓰는 임시 전용 APDU INS 값입니다. */
+#define WBEE_APDU_CLA           0x80
+#define WBEE_APDU_INS_RESULT    0x52
+#define WBEE_RESULT_MAX_LEN     48
+
 static const char *TAG = "rfid_rc522";
 /* SPI 장치 핸들입니다. RC522와 통신할 때 이 핸들을 계속 사용합니다. */
 static spi_device_handle_t s_spi = NULL;
@@ -337,6 +342,44 @@ static esp_err_t rc522_select_wbee_aid(uint8_t *response, size_t *response_len)
     return rc522_transceive_with_crc(frame, 7 + sizeof(WBEE_HCE_AID), response, response_len);
 }
 
+static esp_err_t rc522_send_wbee_result_apdu(const char *result_text, uint8_t *response, size_t *response_len)
+{
+    /*
+     * ESP32 -> Android HCE 결과 보고 APDU입니다.
+     *
+     * APDU:
+     *   80 52 00 00 Lc result_text
+     *
+     * 의미:
+     *   CLA 0x80: 우리 프로젝트 전용 명령
+     *   INS 0x52: result의 R을 떠올리면 됩니다.
+     *   Data: OK|... 또는 ERR|... 문자열
+     *
+     * SELECT AID 다음에 보내는 두 번째 I-Block이라서 PCB는 0x03을 사용합니다.
+     * RC522/ISO-DEP 구현은 아직 실험 단계라 폰 기종에 따라 이 블록 번호 처리가 민감할 수 있습니다.
+     */
+    if (result_text == NULL || response == NULL || response_len == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t result_len = strnlen(result_text, WBEE_RESULT_MAX_LEN + 1);
+    if (result_len == 0 || result_len > WBEE_RESULT_MAX_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t frame[64] = {
+        0x03, /* I-Block PCB, SELECT 다음 블록 번호 */
+        WBEE_APDU_CLA,
+        WBEE_APDU_INS_RESULT,
+        0x00, /* P1 */
+        0x00, /* P2 */
+        (uint8_t)result_len,
+    };
+    memcpy(&frame[6], result_text, result_len);
+
+    return rc522_transceive_with_crc(frame, 6 + result_len, response, response_len);
+}
+
 esp_err_t rfid_rc522_init(void)
 {
     /* RC522 RST 핀을 출력으로 설정합니다. */
@@ -547,6 +590,55 @@ esp_err_t rfid_rc522_read_hce_payload(char *buffer, size_t buffer_len)
     buffer[payload_len] = '\0';
 
     return payload_len > 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t rfid_rc522_send_hce_result(const char *result_text)
+{
+    /*
+     * 폰이 payload를 보낸 뒤 ESP32가 실제 적용 결과를 다시 알려주는 함수입니다.
+     * 성공 예: OK|window|scheduled
+     * 실패 예: ERR|rtc_missing
+     *
+     * 폰 쪽 HCE 서비스는 INS=0x52 명령을 받으면 data 영역의 문자열을 앱 UI/로그로 넘기면 됩니다.
+     */
+    if (result_text == NULL || result_text[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t response[32] = {0};
+    size_t response_len = sizeof(response);
+    ESP_RETURN_ON_ERROR(rc522_send_wbee_result_apdu(result_text, response, &response_len), TAG, "send result APDU failed");
+    rc522_strip_crc_if_present(response, &response_len);
+
+    if (response_len < 3) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    /*
+     * 결과 보고 APDU에 대한 폰의 응답도 I-Block 안에 들어옵니다.
+     * INF 영역 마지막 2바이트가 90 00이면 폰이 결과를 정상 수신했다고 봅니다.
+     */
+    uint8_t pcb = response[0];
+    size_t inf_offset = 1;
+    if ((pcb & 0x08) != 0) {
+        inf_offset++;
+    }
+    if ((pcb & 0x04) != 0) {
+        inf_offset++;
+    }
+    if (response_len < inf_offset + 2) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    uint8_t sw1 = response[response_len - 2];
+    uint8_t sw2 = response[response_len - 1];
+    if (sw1 != 0x90 || sw2 != 0x00) {
+        ESP_LOGW(TAG, "HCE result report returned SW=%02X%02X", sw1, sw2);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    ESP_LOGI(TAG, "HCE result reported to phone: %s", result_text);
+    return ESP_OK;
 }
 
 void rfid_uid_to_string(const rfid_uid_t *uid, char *buffer, size_t buffer_len)
