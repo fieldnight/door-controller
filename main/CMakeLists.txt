@@ -1,0 +1,14 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "app_config.c"
+        "rtc_ds3231.c"
+        "servo_sg90.c"
+        "rfid_rc522.c"
+        "card_profiles.c"
+        "nfc_payload.c"
+        "schedule.c"
+        "console_commands.c"
+    INCLUDE_DIRS
+        "."
+)
