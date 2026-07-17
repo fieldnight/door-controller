@@ -1,11 +1,12 @@
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include "app_config.h"
+#include "battery_monitor.h"
 #include "card_profiles.h"
 #include "console_commands.h"
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nfc_payload.h"
@@ -14,12 +15,16 @@
 #include "rtc_ds3231.h"
 #include "schedule.h"
 #include "servo_sg90.h"
+#include "system_health.h"
+
+/* 같은 카드/폰을 리더기에 계속 올려두었을 때 같은 동작을 너무 자주 반복하지 않기 위한 시간입니다. */
+#define CARD_REPEAT_SUPPRESS_MS 2000
 
 static const char *TAG = "auto_door";
 
 static void run_scheduled_action(schedule_action_t action)
 {
-    /* 스케줄이 open이면 서보를 열림 각도로 움직입니다. */
+    /* 스케줄 결과가 open이면 서보를 열림 각도로 움직입니다. */
     if (action == SCHEDULE_ACTION_OPEN) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(servo_sg90_open());
         return;
@@ -34,93 +39,117 @@ static void schedule_task(void *arg)
     /* FreeRTOS task 인자는 여기서 쓰지 않으므로 명시적으로 무시합니다. */
     (void)arg;
 
+    /* 이 task를 watchdog 감시 대상에 등록합니다. */
+    system_health_watch_current_task("schedule_task");
+
+    /* RTC가 빠졌을 때 같은 경고 로그가 계속 도배되지 않도록 마지막 출력 시간을 기억합니다. */
+    TickType_t last_rtc_warning_tick = 0;
+    /* 부팅 후 현재 시각에 맞는 문 상태를 한 번 복구했는지 기억합니다. */
+    bool startup_reconciled = false;
+
     while (true) {
-        /* RTC에서 읽은 현재 시간을 담을 변수입니다. */
-        rtc_datetime_t now;
+        /* 이 task가 멈추지 않고 살아 있다는 신호를 watchdog에 보냅니다. */
+        system_health_feed_watchdog();
+
         /* DS3231 RTC에서 현재 시간을 읽습니다. */
+        rtc_datetime_t now;
         esp_err_t err = rtc_ds3231_get_time(&now);
         if (err == ESP_OK) {
-            /* 지금 실행해야 하는 스케줄 정보를 받을 변수입니다. */
+            /*
+             * 전원이 돌아온 직후에는 다음 예약 시각까지 기다리지 않습니다.
+             * 저장된 스케줄과 현재 RTC 시각을 비교해 문이 지금 열려야 하는지 닫혀야 하는지 맞춥니다.
+             */
+            if (!startup_reconciled) {
+                schedule_action_t recovery_action;
+                if (schedule_get_recovery_action(&now, &recovery_action)) {
+                    ESP_LOGI(TAG, "restoring door state from saved schedule: %s",
+                             schedule_action_name(recovery_action));
+                    run_scheduled_action(recovery_action);
+                }
+                startup_reconciled = true;
+            }
+
+            /* 지금 시간이 스케줄 실행 조건과 맞는지 확인합니다. */
             daily_schedule_t schedule;
-            /* 현재 시간이 저장된 스케줄 시간과 일치하는지 확인합니다. */
             if (schedule_should_run_now(&now, &schedule)) {
-                /* 사람이 읽기 좋게 현재 시간을 문자열로 바꿉니다. */
                 char time_text[32];
                 rtc_datetime_to_string(&now, time_text, sizeof(time_text));
-                /* 몇 시에 어떤 동작이 실행됐는지 로그로 남깁니다. */
+
                 ESP_LOGI(TAG, "scheduled action fired at %s: %s", time_text, schedule_action_name(schedule.action));
-                /* 실제 서보 open/close 동작을 실행합니다. */
                 run_scheduled_action(schedule.action);
             }
         } else {
             /*
-             * RTC가 잠깐 빠졌거나 배선이 불안정하면 경고만 찍고 계속 반복합니다.
-             * 여기서 프로그램을 멈추면 나머지 콘솔/RFID 기능까지 같이 죽기 때문입니다.
+             * RTC가 빠졌거나 배선이 불안정하면 시간 기반 스케줄은 판단할 수 없습니다.
+             * 그래도 task는 계속 살려둡니다. 콘솔, RFID, 서보 같은 나머지 기능은 계속 쓸 수 있어야 합니다.
              */
-            ESP_LOGW(TAG, "RTC read failed in schedule task: %s", esp_err_to_name(err));
+            TickType_t now_tick = xTaskGetTickCount();
+            if (last_rtc_warning_tick == 0 ||
+                (now_tick - last_rtc_warning_tick) >= pdMS_TO_TICKS(APP_RTC_WARN_INTERVAL_MS)) {
+                ESP_LOGW(TAG, "RTC read failed in schedule task: %s", esp_err_to_name(err));
+                last_rtc_warning_tick = now_tick;
+            }
         }
 
-        /* 너무 자주 확인하면 CPU를 낭비하므로 설정된 주기만큼 쉬었다가 다시 확인합니다. */
+        /* 1초마다 한 번씩만 스케줄을 확인합니다. */
         vTaskDelay(pdMS_TO_TICKS(APP_SCHEDULE_POLL_MS));
     }
 }
 
 static bool uid_is_same(const rfid_uid_t *a, const rfid_uid_t *b)
 {
-    /* 두 UID의 길이가 같고 실제 바이트 내용도 같으면 같은 카드/폰으로 봅니다. */
+    /* UID 길이와 실제 바이트가 모두 같으면 같은 카드/폰으로 봅니다. */
     return a->length == b->length && memcmp(a->bytes, b->bytes, a->length) == 0;
 }
 
-static void apply_hce_payload_or_fallback_uid(const rfid_uid_t *uid, const char *uid_text)
+static esp_err_t apply_payload_text(const char *payload_text, const char *uid_text)
 {
-    /*
-     * 제품의 메인 정책입니다.
-     *
-     * 여러 사람이 각자 자기 폰을 찍는 구조에서는 UID를 기준으로 동작을 정하면 안 됩니다.
-     * 폰마다 UID가 다를 수도 있고, 같은 폰 안에서 만든 여러 카드가 같은 UID처럼 보일 수도 있습니다.
-     *
-     * 그래서 ESP32는 "이 폰이 누구냐"보다 "폰이 어떤 payload를 보냈냐"를 먼저 봅니다.
-     * 예: WBEE|벌통1|cycle|07:00|18:00
-     */
-    char payload_text[NFC_PAYLOAD_MAX_LEN] = {0};
-    esp_err_t hce_result = rfid_rc522_read_hce_payload(payload_text, sizeof(payload_text));
-    if (hce_result == ESP_OK) {
-        /* HCE에서 읽은 문자열 payload를 구조체로 파싱합니다. */
-        nfc_payload_t payload = {0};
-        esp_err_t parse_result = nfc_payload_parse(payload_text, &payload);
-        if (parse_result != ESP_OK) {
-            ESP_LOGW(TAG, "HCE payload parse failed: %s text=\"%s\"", esp_err_to_name(parse_result), payload_text);
-            return;
-        }
-
-        /* 파싱된 payload를 실제 스케줄에 적용합니다. */
-        esp_err_t apply_result = nfc_payload_apply(&payload);
-        ESP_LOGI(
-            TAG,
-            "HCE payload applied: uid=%s title=\"%s\" mode=%s start=%02d:%02d end=%02d:%02d result=%s",
-            uid_text,
-            payload.title,
-            nfc_payload_mode_name(payload.mode),
-            payload.start_hour,
-            payload.start_minute,
-            payload.end_hour,
-            payload.end_minute,
-            esp_err_to_name(apply_result)
-        );
-        return;
+    /* HCE에서 읽은 문자열 payload를 구조체로 해석합니다. */
+    nfc_payload_t payload = {0};
+    esp_err_t parse_result = nfc_payload_parse(payload_text, &payload);
+    if (parse_result != ESP_OK) {
+        ESP_LOGW(TAG, "HCE payload parse failed: %s text=\"%s\"", esp_err_to_name(parse_result), payload_text);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(rfid_rc522_send_hce_result("ERR|parse"));
+        return parse_result;
     }
 
+    /* 해석된 payload를 실제 스케줄/서보 동작으로 적용합니다. */
+    esp_err_t apply_result = nfc_payload_apply(&payload);
+    char result_text[48] = {0};
+    if (apply_result == ESP_OK) {
+        snprintf(result_text, sizeof(result_text), "OK|%s|applied", nfc_payload_mode_name(payload.mode));
+    } else {
+        snprintf(result_text, sizeof(result_text), "ERR|%s", esp_err_to_name(apply_result));
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(rfid_rc522_send_hce_result(result_text));
+
+    ESP_LOGI(
+        TAG,
+        "HCE payload applied: uid=%s title=\"%s\" mode=%s start=%02d:%02d end=%02d:%02d result=%s",
+        uid_text,
+        payload.title,
+        nfc_payload_mode_name(payload.mode),
+        payload.start_hour,
+        payload.start_minute,
+        payload.end_hour,
+        payload.end_minute,
+        esp_err_to_name(apply_result)
+    );
+    return apply_result;
+}
+
+static esp_err_t apply_fixed_uid_fallback(const rfid_uid_t *uid, const char *uid_text, esp_err_t hce_result)
+{
     /*
-     * HCE payload를 못 읽었을 때만 예비 기능으로 물리 RFID 카드 UID를 확인합니다.
-     * 최종 제품에서 "폰만 사용"으로 확정하면 이 fallback은 나중에 제거해도 됩니다.
+     * 모바일 HCE payload를 못 읽었을 때만 물리 RFID 카드 UID 기반 예비 동작을 확인합니다.
+     * 최종 제품이 "폰 payload만 사용"으로 확정되면 이 fallback은 나중에 제거해도 됩니다.
      */
     const card_profile_t *profile = card_profiles_find_by_uid(uid);
     if (profile == NULL) {
         ESP_LOGW(TAG, "no HCE payload and no fixed card profile: UID=%s HCE=%s", uid_text, esp_err_to_name(hce_result));
-        return;
+        return ESP_ERR_NOT_FOUND;
     }
 
-    /* 등록된 물리 카드라면 그 카드에 저장된 예비 스케줄을 적용합니다. */
     esp_err_t apply_result = card_profiles_apply(profile);
     if (apply_result == ESP_OK) {
         ESP_LOGI(
@@ -136,6 +165,32 @@ static void apply_hce_payload_or_fallback_uid(const rfid_uid_t *uid, const char 
     } else {
         ESP_LOGE(TAG, "fixed UID fallback failed: %s", esp_err_to_name(apply_result));
     }
+
+    return apply_result;
+}
+
+static bool create_monitored_task(
+    TaskFunction_t task_function,
+    const char *task_name,
+    uint32_t stack_size,
+    UBaseType_t priority,
+    system_task_id_t task_id
+)
+{
+    /*
+     * task 생성도 실패할 수 있습니다. 예를 들어 RAM이 부족하면 새 task가 만들어지지 않습니다.
+     * 그래서 결과를 꼭 확인하고, health 명령에서 볼 수 있도록 task handle을 등록합니다.
+     */
+    TaskHandle_t handle = NULL;
+    BaseType_t result = xTaskCreate(task_function, task_name, stack_size, NULL, priority, &handle);
+    if (result != pdPASS || handle == NULL) {
+        ESP_LOGE(TAG, "task create failed: %s", task_name);
+        return false;
+    }
+
+    system_health_register_task(task_id, task_name, handle);
+    ESP_LOGI(TAG, "task created: %s stack=%u priority=%u", task_name, (unsigned)stack_size, (unsigned)priority);
+    return true;
 }
 
 static void rfid_task(void *arg)
@@ -143,45 +198,65 @@ static void rfid_task(void *arg)
     /* FreeRTOS task 인자는 여기서 쓰지 않으므로 명시적으로 무시합니다. */
     (void)arg;
 
-    /* 마지막으로 본 UID입니다. 같은 폰/카드를 계속 대고 있을 때 로그가 너무 많이 찍히지 않게 씁니다. */
+    /* 이 task를 watchdog 감시 대상에 등록합니다. */
+    system_health_watch_current_task("rfid_task");
+
+    /*
+     * 마지막으로 처리한 UID와 payload를 기억합니다.
+     * 같은 폰을 계속 대고 있을 때 같은 payload를 1초에 여러 번 적용하지 않기 위한 장치입니다.
+     */
     rfid_uid_t last_uid = {0};
-    /* 마지막으로 카드를 본 시각입니다. FreeRTOS tick 단위입니다. */
-    TickType_t last_seen_tick = 0;
+    char last_payload[NFC_PAYLOAD_MAX_LEN] = {0};
+    TickType_t last_applied_tick = 0;
 
     while (true) {
-        /* 이번 루프에서 읽은 카드 또는 폰의 UID를 담습니다. */
+        system_health_feed_watchdog();
+
+        /* RC522 앞에 카드/폰이 있는지 확인하고 UID를 읽습니다. */
         rfid_uid_t uid = {0};
-        /* RC522에게 "앞에 카드나 폰이 있니?"라고 물어봅니다. */
         esp_err_t err = rfid_rc522_poll(&uid);
         if (err == ESP_OK) {
             TickType_t now_tick = xTaskGetTickCount();
 
+            char uid_text[RFID_UID_MAX_LEN * 3] = {0};
+            rfid_uid_to_string(&uid, uid_text, sizeof(uid_text));
+
             /*
-             * 같은 UID가 2초 안에 다시 읽히면 같은 카드를 계속 대고 있는 것으로 보고 중복 처리를 줄입니다.
-             * 서로 다른 폰은 UID가 다를 수 있으므로 바로 새 이벤트로 처리됩니다.
+             * 먼저 모바일 HCE payload를 읽어 봅니다.
+             * 같은 폰은 UID가 같아도, 앱에서 선택한 카드 payload는 달라질 수 있으므로 payload를 우선합니다.
              */
-            bool duplicate =
-                uid_is_same(&uid, &last_uid) &&
-                (now_tick - last_seen_tick) < pdMS_TO_TICKS(2000);
+            char payload_text[NFC_PAYLOAD_MAX_LEN] = {0};
+            esp_err_t hce_result = rfid_rc522_read_hce_payload(payload_text, sizeof(payload_text));
+            if (hce_result == ESP_OK) {
+                bool same_payload = strcmp(payload_text, last_payload) == 0;
+                bool too_soon = (now_tick - last_applied_tick) < pdMS_TO_TICKS(CARD_REPEAT_SUPPRESS_MS);
 
-            if (!duplicate) {
-                /* UID는 동작 판단 기준이 아니라 디버그 로그용으로만 출력합니다. */
-                char uid_text[RFID_UID_MAX_LEN * 3] = {0};
-                rfid_uid_to_string(&uid, uid_text, sizeof(uid_text));
-                ESP_LOGI(TAG, "NFC/RFID target detected, UID=%s", uid_text);
+                if (!same_payload || !too_soon) {
+                    ESP_LOGI(TAG, "NFC phone payload detected, UID=%s payload=\"%s\"", uid_text, payload_text);
+                    (void)apply_payload_text(payload_text, uid_text);
+                    snprintf(last_payload, sizeof(last_payload), "%s", payload_text);
+                    last_uid = uid;
+                    last_applied_tick = now_tick;
+                }
+            } else {
+                /*
+                 * HCE가 아니거나 payload 읽기에 실패한 경우에는 물리 카드 UID fallback을 사용합니다.
+                 * 이때는 같은 UID를 짧은 시간에 반복 처리하지 않습니다.
+                 */
+                bool same_uid = uid_is_same(&uid, &last_uid);
+                bool too_soon = (now_tick - last_applied_tick) < pdMS_TO_TICKS(CARD_REPEAT_SUPPRESS_MS);
 
-                /* 실제 동작 판단은 UID가 아니라 HCE payload를 우선합니다. */
-                apply_hce_payload_or_fallback_uid(&uid, uid_text);
-
-                /* 다음 중복 판정을 위해 마지막 UID를 갱신합니다. */
-                last_uid = uid;
+                if (!same_uid || !too_soon) {
+                    ESP_LOGI(TAG, "NFC/RFID target detected, UID=%s", uid_text);
+                    (void)apply_fixed_uid_fallback(&uid, uid_text, hce_result);
+                    last_payload[0] = '\0';
+                    last_uid = uid;
+                    last_applied_tick = now_tick;
+                }
             }
-
-            /* 마지막으로 카드/폰을 본 시각을 갱신합니다. */
-            last_seen_tick = now_tick;
         }
 
-        /* RFID는 설정된 주기마다 한 번씩 확인합니다. */
+        /* 정해진 주기마다 카드/폰을 다시 확인합니다. */
         vTaskDelay(pdMS_TO_TICKS(APP_RFID_POLL_MS));
     }
 }
@@ -189,17 +264,11 @@ static void rfid_task(void *arg)
 void app_main(void)
 {
     /*
-     * NVS는 ESP32 내부 작은 저장소입니다.
-     * 지금은 복잡한 설정 저장보다는 ESP-IDF 기본 초기화 목적으로 사용합니다.
+     * 스케줄은 ESP32 내부 플래시의 NVS에 저장합니다.
+     * 따라서 정전이나 watchdog 재부팅 뒤에도 마지막 스케줄을 복구할 수 있습니다.
+     * 단, open_now/close_now로 잠깐 바꾼 물리적인 문 상태 자체는 스케줄이 아니므로 저장하지 않습니다.
      */
-    esp_err_t nvs_result = nvs_flash_init();
-    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_result = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(nvs_result);
 
-    /* 부팅 직후 어떤 핀 구성을 쓰는지 모니터에 출력합니다. */
     ESP_LOGI(TAG, "automatic door controller starting");
     ESP_LOGI(TAG, "RTC: SDA GPIO%d, SCL GPIO%d", APP_I2C_SDA_GPIO, APP_I2C_SCL_GPIO);
     ESP_LOGI(
@@ -213,22 +282,44 @@ void app_main(void)
     );
     ESP_LOGI(TAG, "Servo: signal GPIO%d", APP_SERVO_GPIO);
 
-    /* 스케줄 저장/조회 기능을 먼저 초기화합니다. */
+    /*
+     * NVS는 ESP32 플래시 안의 작은 설정 저장소입니다.
+     * 저장소 형식이 바뀌었거나 공간이 부족한 특수 상황에서는 한 번 지우고 다시 초기화합니다.
+     */
+    esp_err_t nvs_result = nvs_flash_init();
+    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_result = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_result);
+
+    /* NVS 준비 후 저장된 스케줄을 복구하고 watchdog을 초기화합니다. */
     ESP_ERROR_CHECK(schedule_init());
+    ESP_ERROR_CHECK(system_health_init_watchdog());
 
     /*
-     * RTC 초기화입니다.
-     * RTC가 정상 연결되면 시간 기반 스케줄 task를 켭니다.
-     * RTC가 빠져 있어도 콘솔/RFID 테스트는 계속 할 수 있게 경고만 남깁니다.
+     * 배터리 전압 측정용 ADC를 초기화합니다.
+     * 전압 분배 회로가 아직 안 붙어 있어도 시스템 전체가 죽으면 안 되므로
+     * 실패 시 로그만 남기고 나머지 기능은 계속 실행합니다.
+     */
+    esp_err_t battery_result = battery_monitor_init();
+    if (battery_result == ESP_OK) {
+        ESP_LOGI(TAG, "Battery monitor initialized");
+    } else {
+        ESP_LOGW(TAG, "Battery monitor not ready: %s", esp_err_to_name(battery_result));
+    }
+
+    /*
+     * RTC를 초기화합니다.
+     * 실패해도 시스템 전체를 죽이지 않습니다. 콘솔/RFID/서보 테스트는 계속 가능해야 하기 때문입니다.
      */
     esp_err_t rtc_result = rtc_ds3231_init();
     if (rtc_result == ESP_OK) {
         ESP_LOGI(TAG, "DS3231 RTC initialized");
-        xTaskCreate(schedule_task, "schedule_task", 4096, NULL, 5, NULL);
     } else {
         ESP_LOGW(
             TAG,
-            "DS3231 RTC not ready: %s. Time commands and schedules are disabled until wiring is fixed.",
+            "DS3231 RTC not ready: %s. Schedule task will stay alive, but time-based actions need RTC wiring.",
             esp_err_to_name(rtc_result)
         );
     }
@@ -242,21 +333,31 @@ void app_main(void)
     }
 
     /*
+     * 스케줄 task가 서보 초기화보다 먼저 실행되면 초기화되지 않은 PWM을 건드릴 수 있습니다.
+     * 따라서 서보 준비가 끝난 다음 task를 시작합니다.
+     */
+    create_monitored_task(schedule_task, "schedule_task", APP_SCHEDULE_TASK_STACK, 5, SYSTEM_TASK_SCHEDULE);
+
+    /*
      * RFID-RC522 리더기를 초기화합니다.
      * 정상 연결되면 별도 task에서 계속 카드/폰을 감지합니다.
      */
-    esp_err_t rfid_result = rfid_rc522_init();
-    if (rfid_result == ESP_OK) {
-        ESP_LOGI(TAG, "RFID-RC522 initialized");
-        xTaskCreate(rfid_task, "rfid_task", 4096, NULL, 5, NULL);
+    if (APP_RFID_RC522_ENABLED) {
+        esp_err_t rfid_result = rfid_rc522_init();
+        if (rfid_result == ESP_OK) {
+            ESP_LOGI(TAG, "RFID-RC522 initialized");
+            create_monitored_task(rfid_task, "rfid_task", APP_RFID_TASK_STACK, 5, SYSTEM_TASK_RFID);
+        } else {
+            ESP_LOGW(
+                TAG,
+                "RFID-RC522 not ready: %s. Card detection is disabled until wiring is fixed.",
+                esp_err_to_name(rfid_result)
+            );
+        }
     } else {
-        ESP_LOGW(
-            TAG,
-            "RFID-RC522 not ready: %s. Card detection is disabled until wiring is fixed.",
-            esp_err_to_name(rfid_result)
-        );
+        ESP_LOGW(TAG, "RFID-RC522 is disabled by APP_RFID_RC522_ENABLED");
     }
 
-    /* 마지막으로 사용자 명령을 받는 콘솔 task를 켭니다. */
-    xTaskCreate(console_commands_task, "console_task", 4096, NULL, 4, NULL);
+    /* 마지막으로 사용자가 직접 명령을 입력할 수 있는 콘솔 task를 켭니다. */
+    create_monitored_task(console_commands_task, "console_task", APP_CONSOLE_TASK_STACK, 4, SYSTEM_TASK_CONSOLE);
 }

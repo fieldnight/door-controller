@@ -2,13 +2,23 @@ idf_component_register(
     SRCS
         "app_main.c"
         "app_config.c"
+        "battery_monitor.c"
         "rtc_ds3231.c"
         "servo_sg90.c"
         "rfid_rc522.c"
         "card_profiles.c"
         "nfc_payload.c"
         "schedule.c"
+        "system_health.c"
         "console_commands.c"
     INCLUDE_DIRS
         "."
+    PRIV_REQUIRES
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_ledc
+        esp_driver_spi
+        esp_driver_uart
+        esp_adc
+        nvs_flash
 )
