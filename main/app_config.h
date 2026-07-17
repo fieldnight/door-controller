@@ -3,6 +3,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c_types.h"
 #include "driver/spi_master.h"
+#include "esp_adc/adc_oneshot.h"
 
 /*
  * 이 파일은 "하드웨어 설정표"입니다.
@@ -35,6 +36,9 @@
 #define APP_RFID_CS_GPIO          GPIO_NUM_5
 /* RC522 RST -> ESP32 GPIO27 */
 #define APP_RFID_RST_GPIO         GPIO_NUM_27
+
+/* RC522 NFC 리더를 초기화하고 계속 폴링합니다. */
+#define APP_RFID_RC522_ENABLED    1
 
 /* SG90 서보모터의 주황색/노란색 신호선은 GPIO13(P13)에 연결합니다. */
 #define APP_SERVO_GPIO            GPIO_NUM_13
@@ -69,3 +73,24 @@
 #define APP_SCHEDULE_TASK_STACK   4096
 #define APP_RFID_TASK_STACK       4096
 #define APP_CONSOLE_TASK_STACK    4096
+
+/*
+ * 배터리 전압 측정 설정입니다.
+ *
+ * ESP32 ADC 핀에는 배터리를 절대 직접 연결하면 안 됩니다.
+ * ADC 입력은 3.3V를 넘으면 위험하므로 반드시 저항 2개로 전압을 나누어 넣어야 합니다.
+ *
+ * 기본값은 GPIO34(ADC1_CH6)에 아래처럼 연결하는 것을 가정합니다.
+ *
+ *   배터리 + ---- 100k ---- GPIO34 ---- 47k ---- GND
+ *
+ * 이 경우 ESP32가 GPIO34에서 읽은 전압에 (100k + 47k) / 47k 를 곱하면
+ * 실제 배터리 전압에 가까운 값이 됩니다.
+ */
+#define APP_BATTERY_MONITOR_ENABLED     1
+#define APP_BATTERY_ADC_UNIT            ADC_UNIT_1
+#define APP_BATTERY_ADC_CHANNEL         ADC_CHANNEL_6
+#define APP_BATTERY_ADC_ATTEN           ADC_ATTEN_DB_12
+#define APP_BATTERY_DIVIDER_TOP_OHM     100000
+#define APP_BATTERY_DIVIDER_BOTTOM_OHM  47000
+#define APP_BATTERY_SAMPLE_COUNT        16

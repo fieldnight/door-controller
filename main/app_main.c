@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "app_config.h"
+#include "battery_monitor.h"
 #include "card_profiles.h"
 #include "console_commands.h"
 #include "esp_err.h"
@@ -9,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nfc_payload.h"
+#include "nvs_flash.h"
 #include "rfid_rc522.h"
 #include "rtc_ds3231.h"
 #include "schedule.h"
@@ -42,6 +44,8 @@ static void schedule_task(void *arg)
 
     /* RTC가 빠졌을 때 같은 경고 로그가 계속 도배되지 않도록 마지막 출력 시간을 기억합니다. */
     TickType_t last_rtc_warning_tick = 0;
+    /* 부팅 후 현재 시각에 맞는 문 상태를 한 번 복구했는지 기억합니다. */
+    bool startup_reconciled = false;
 
     while (true) {
         /* 이 task가 멈추지 않고 살아 있다는 신호를 watchdog에 보냅니다. */
@@ -51,6 +55,20 @@ static void schedule_task(void *arg)
         rtc_datetime_t now;
         esp_err_t err = rtc_ds3231_get_time(&now);
         if (err == ESP_OK) {
+            /*
+             * 전원이 돌아온 직후에는 다음 예약 시각까지 기다리지 않습니다.
+             * 저장된 스케줄과 현재 RTC 시각을 비교해 문이 지금 열려야 하는지 닫혀야 하는지 맞춥니다.
+             */
+            if (!startup_reconciled) {
+                schedule_action_t recovery_action;
+                if (schedule_get_recovery_action(&now, &recovery_action)) {
+                    ESP_LOGI(TAG, "restoring door state from saved schedule: %s",
+                             schedule_action_name(recovery_action));
+                    run_scheduled_action(recovery_action);
+                }
+                startup_reconciled = true;
+            }
+
             /* 지금 시간이 스케줄 실행 조건과 맞는지 확인합니다. */
             daily_schedule_t schedule;
             if (schedule_should_run_now(&now, &schedule)) {
@@ -246,8 +264,9 @@ static void rfid_task(void *arg)
 void app_main(void)
 {
     /*
-     * 이 프로젝트는 사용자가 요구한 대로 스케줄을 플래시에 저장하지 않습니다.
-     * 즉 전원을 끄면 현재 적용된 스케줄은 사라지고, 다시 NFC payload를 찍어 적용해야 합니다.
+     * 스케줄은 ESP32 내부 플래시의 NVS에 저장합니다.
+     * 따라서 정전이나 watchdog 재부팅 뒤에도 마지막 스케줄을 복구할 수 있습니다.
+     * 단, open_now/close_now로 잠깐 바꾼 물리적인 문 상태 자체는 스케줄이 아니므로 저장하지 않습니다.
      */
 
     ESP_LOGI(TAG, "automatic door controller starting");
@@ -263,9 +282,32 @@ void app_main(void)
     );
     ESP_LOGI(TAG, "Servo: signal GPIO%d", APP_SERVO_GPIO);
 
-    /* 스케줄 저장소와 watchdog을 먼저 초기화합니다. */
+    /*
+     * NVS는 ESP32 플래시 안의 작은 설정 저장소입니다.
+     * 저장소 형식이 바뀌었거나 공간이 부족한 특수 상황에서는 한 번 지우고 다시 초기화합니다.
+     */
+    esp_err_t nvs_result = nvs_flash_init();
+    if (nvs_result == ESP_ERR_NVS_NO_FREE_PAGES || nvs_result == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_result = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_result);
+
+    /* NVS 준비 후 저장된 스케줄을 복구하고 watchdog을 초기화합니다. */
     ESP_ERROR_CHECK(schedule_init());
     ESP_ERROR_CHECK(system_health_init_watchdog());
+
+    /*
+     * 배터리 전압 측정용 ADC를 초기화합니다.
+     * 전압 분배 회로가 아직 안 붙어 있어도 시스템 전체가 죽으면 안 되므로
+     * 실패 시 로그만 남기고 나머지 기능은 계속 실행합니다.
+     */
+    esp_err_t battery_result = battery_monitor_init();
+    if (battery_result == ESP_OK) {
+        ESP_LOGI(TAG, "Battery monitor initialized");
+    } else {
+        ESP_LOGW(TAG, "Battery monitor not ready: %s", esp_err_to_name(battery_result));
+    }
 
     /*
      * RTC를 초기화합니다.
@@ -282,9 +324,6 @@ void app_main(void)
         );
     }
 
-    /* 스케줄 task는 RTC 초기화 성공 여부와 관계없이 켭니다. RTC가 안 읽히면 내부에서 조용히 대기합니다. */
-    create_monitored_task(schedule_task, "schedule_task", APP_SCHEDULE_TASK_STACK, 5, SYSTEM_TASK_SCHEDULE);
-
     /* 서보 PWM 기능을 초기화합니다. */
     esp_err_t servo_result = servo_sg90_init();
     if (servo_result == ESP_OK) {
@@ -294,19 +333,29 @@ void app_main(void)
     }
 
     /*
+     * 스케줄 task가 서보 초기화보다 먼저 실행되면 초기화되지 않은 PWM을 건드릴 수 있습니다.
+     * 따라서 서보 준비가 끝난 다음 task를 시작합니다.
+     */
+    create_monitored_task(schedule_task, "schedule_task", APP_SCHEDULE_TASK_STACK, 5, SYSTEM_TASK_SCHEDULE);
+
+    /*
      * RFID-RC522 리더기를 초기화합니다.
      * 정상 연결되면 별도 task에서 계속 카드/폰을 감지합니다.
      */
-    esp_err_t rfid_result = rfid_rc522_init();
-    if (rfid_result == ESP_OK) {
-        ESP_LOGI(TAG, "RFID-RC522 initialized");
-        create_monitored_task(rfid_task, "rfid_task", APP_RFID_TASK_STACK, 5, SYSTEM_TASK_RFID);
+    if (APP_RFID_RC522_ENABLED) {
+        esp_err_t rfid_result = rfid_rc522_init();
+        if (rfid_result == ESP_OK) {
+            ESP_LOGI(TAG, "RFID-RC522 initialized");
+            create_monitored_task(rfid_task, "rfid_task", APP_RFID_TASK_STACK, 5, SYSTEM_TASK_RFID);
+        } else {
+            ESP_LOGW(
+                TAG,
+                "RFID-RC522 not ready: %s. Card detection is disabled until wiring is fixed.",
+                esp_err_to_name(rfid_result)
+            );
+        }
     } else {
-        ESP_LOGW(
-            TAG,
-            "RFID-RC522 not ready: %s. Card detection is disabled until wiring is fixed.",
-            esp_err_to_name(rfid_result)
-        );
+        ESP_LOGW(TAG, "RFID-RC522 is disabled by APP_RFID_RC522_ENABLED");
     }
 
     /* 마지막으로 사용자가 직접 명령을 입력할 수 있는 콘솔 task를 켭니다. */

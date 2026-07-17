@@ -106,7 +106,29 @@ esp_err_t rtc_ds3231_init(void)
      * 실제로 DS3231에 2바이트를 보냅니다.
      * 여기서 실패하면 VCC/GND/SDA/SCL 배선 문제일 가능성이 큽니다.
      */
-    return i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS);
+    ESP_RETURN_ON_ERROR(
+        i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS),
+        TAG,
+        "write control failed"
+    );
+
+    /*
+     * 백업 배터리가 없었던 새 RTC는 2000년 등 프로젝트 범위 밖의 값을 가질 수 있습니다.
+     * 폰 payload는 시/분만 보내므로 날짜가 무효하면 상대 날짜 계산용 기준일을 한 번 넣습니다.
+     */
+    rtc_datetime_t current;
+    if (rtc_ds3231_get_time(&current) == ESP_OK && !rtc_datetime_is_valid(&current)) {
+        const rtc_datetime_t baseline = {
+            .year = 2024,
+            .month = 1,
+            .day = 1,
+            .hour = 0,
+            .minute = 0,
+            .second = 0,
+        };
+        return rtc_ds3231_set_time(&baseline);
+    }
+    return ESP_OK;
 }
 
 esp_err_t rtc_ds3231_get_time(rtc_datetime_t *out_time)
@@ -197,6 +219,31 @@ esp_err_t rtc_ds3231_set_time(const rtc_datetime_t *time)
 
     /* 변환한 시간 데이터를 DS3231에 씁니다. */
     return i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS);
+}
+
+esp_err_t rtc_ds3231_set_clock(int hour, int minute)
+{
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    rtc_datetime_t time = {
+        .year = 2024,
+        .month = 1,
+        .day = 1,
+        .hour = hour,
+        .minute = minute,
+        .second = 0,
+    };
+
+    rtc_datetime_t current;
+    if (rtc_ds3231_get_time(&current) == ESP_OK && rtc_datetime_is_valid(&current)) {
+        time.year = current.year;
+        time.month = current.month;
+        time.day = current.day;
+    }
+
+    return rtc_ds3231_set_time(&time);
 }
 
 bool rtc_datetime_is_valid(const rtc_datetime_t *time)

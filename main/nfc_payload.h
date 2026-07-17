@@ -11,17 +11,15 @@
 /*
  * payload가 표현할 수 있는 동작 모드입니다.
  *
- * open / close / cycle은 예전 테스트용 예약 모드입니다.
- * open_now / close_now / alternate_days / window / lock_days는 실제 카드 5개용 모드입니다.
+ * open_now/close_now는 즉시 동작이며 나머지는 RTC 스케줄입니다.
  */
 typedef enum {
-    NFC_PAYLOAD_MODE_OPEN = 0,
-    NFC_PAYLOAD_MODE_CLOSE,
-    NFC_PAYLOAD_MODE_CYCLE,
-    NFC_PAYLOAD_MODE_OPEN_NOW,
+    NFC_PAYLOAD_MODE_OPEN_NOW = 0,
     NFC_PAYLOAD_MODE_CLOSE_NOW,
-    NFC_PAYLOAD_MODE_ALTERNATE_DAYS,
+    NFC_PAYLOAD_MODE_OPEN_AT,
+    NFC_PAYLOAD_MODE_CLOSE_AT,
     NFC_PAYLOAD_MODE_WINDOW,
+    NFC_PAYLOAD_MODE_ALTERNATE_24H,
     NFC_PAYLOAD_MODE_LOCK_DAYS,
 } nfc_payload_mode_t;
 
@@ -37,6 +35,10 @@ typedef struct {
     int end_minute;
     int days;
     bool close_first;
+    bool repeat;
+    bool has_phone_time;
+    int phone_hour;
+    int phone_minute;
 } nfc_payload_t;
 
 esp_err_t nfc_payload_parse(const char *text, nfc_payload_t *out_payload);

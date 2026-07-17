@@ -8,3 +8,13 @@ dependencies.lock
 .vscode/settings.json
 .vscode/launch.json
 .vscode/c_cpp_properties.json
+
+# Local SDK/tool downloads
+android-sdk/
+commandlinetools-win.zip
+w/
+m/
+tools/
+.tools/
+*.apk
+*.aab

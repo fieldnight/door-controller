@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "app_config.h"
+#include "battery_monitor.h"
 #include "card_profiles.h"
 #include "driver/uart.h"
 #include "esp_err.h"
@@ -52,15 +54,17 @@ static void print_help(void)
     printf("  close                        Move servo to closed angle now\n");
     printf("  angle DEG                    Move servo to 0-180 degrees\n");
     printf("  rfid                         Read RC522 status and try one card/phone read\n");
+    printf("  battery                      Read battery voltage from ADC divider\n");
     printf("  health                       Show heap and task stack margins\n");
-    printf("  payload WBEE|title|mode|start|end\n");
+    printf("  payload WBEE|title|mode|start|end|repeat|phone_HH:MM\n");
     printf("\n");
     printf("Payload examples for the 5 default phone cards:\n");
-    printf("  payload WBEE|open-card|open_now||\n");
-    printf("  payload WBEE|close-card|close_now||\n");
-    printf("  payload WBEE|alternate|alternate_days|close_first|\n");
-    printf("  payload WBEE|morning-window|window|09:00|14:00\n");
-    printf("  payload WBEE|pesticide-lock|lock_days|3|\n");
+    printf("  payload WBEE|ON|open_now|||0|\n");
+    printf("  payload WBEE|OFF|close_now|||0|\n");
+    printf("  payload WBEE|OPEN|open_at|09:00||0|08:40\n");
+    printf("  payload WBEE|WINDOW|window|09:00|14:00|1|08:40\n");
+    printf("  payload WBEE|ALT|alternate_24h|close_first||1|\n");
+    printf("  payload WBEE|LOCK|lock_days|3||0|\n");
     printf("\n");
 }
 
@@ -171,12 +175,15 @@ static void handle_schedule(void)
         return;
     }
 
-    if (status.mode == SCHEDULE_MODE_ALTERNATE_DAYS) {
+    if (status.mode == SCHEDULE_MODE_ALTERNATE_24H) {
+        char next_text[32];
+        rtc_datetime_to_string(&status.alternate_next_at, next_text, sizeof(next_text));
         printf(
-            "Alternate days: first day is %s, base_day=%d, last_run_day=%d\n",
+            "Alternate 24h: first=%s repeat=%s phase=%d next=%s\n",
             status.alternate_close_first ? "close" : "open",
-            status.alternate_base_day_index,
-            status.alternate_last_run_day_index
+            status.repeat ? "true" : "false",
+            status.alternate_phase,
+            next_text
         );
         return;
     }
@@ -203,6 +210,12 @@ static void handle_angle(const char *args)
 
 static void handle_rfid(void)
 {
+    if (!APP_RFID_RC522_ENABLED) {
+        printf("RFID-RC522 is disabled by APP_RFID_RC522_ENABLED.\n");
+        printf("For battery testing this is intentional. Set it to 1 in app_config.h to test NFC again.\n");
+        return;
+    }
+
     /* RC522가 SPI로 정상 응답하는지 version register로 확인합니다. */
     uint8_t version = 0;
     esp_err_t err = rfid_rc522_get_version(&version);
@@ -271,18 +284,21 @@ static void handle_payload(const char *args)
     esp_err_t err = nfc_payload_parse(args, &payload);
     if (err != ESP_OK) {
         printf("Payload parse failed: %s\n", esp_err_to_name(err));
-        printf("Example: payload WBEE|morning-window|window|09:00|14:00\n");
+        printf("Example: payload WBEE|WINDOW|window|09:00|14:00|1|08:40\n");
         return;
     }
 
     printf(
-        "Payload parsed: title=\"%s\" mode=%s start=%02d:%02d end=%02d:%02d days=%d close_first=%s\n",
+        "Payload parsed: title=\"%s\" mode=%s start=%02d:%02d end=%02d:%02d repeat=%s phone=%02d:%02d days=%d close_first=%s\n",
         payload.title,
         nfc_payload_mode_name(payload.mode),
         payload.start_hour,
         payload.start_minute,
         payload.end_hour,
         payload.end_minute,
+        payload.repeat ? "true" : "false",
+        payload.phone_hour,
+        payload.phone_minute,
         payload.days,
         payload.close_first ? "true" : "false"
     );
@@ -328,6 +344,8 @@ static void dispatch_command(char *line)
         handle_angle(line + 6);
     } else if (strcmp(line, "rfid") == 0) {
         handle_rfid();
+    } else if (strcmp(line, "battery") == 0) {
+        battery_monitor_print();
     } else if (strcmp(line, "health") == 0) {
         system_health_print();
     } else if (strncmp(line, "payload ", 8) == 0) {

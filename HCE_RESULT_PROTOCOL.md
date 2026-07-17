@@ -47,11 +47,12 @@ Android HCE 서비스는 이 명령을 받으면 현재 앱에서 선택된 카�
 응답 예:
 
 ```text
-WBEE|open-card|open_now|| 90 00
-WBEE|close-card|close_now|| 90 00
-WBEE|alternate|alternate_days|close_first| 90 00
-WBEE|morning-window|window|09:00|14:00 90 00
-WBEE|pesticide-lock|lock_days|3| 90 00
+WBEE|ON|open_now|||0| 90 00
+WBEE|OFF|close_now|||0| 90 00
+WBEE|열기|open_at|09:00||0|08:42 90 00
+WBEE|오전|window|09:00|14:00|1|08:42 90 00
+WBEE|격일|alternate_24h|close_first||1| 90 00
+WBEE|방제|lock_days|3||0| 90 00
 ```
 
 주의: 실제 바이트에는 공백 없이 `UTF-8 payload bytes + 0x90 0x00`을 붙입니다.
@@ -82,7 +83,7 @@ result    UTF-8 결과 문자열
 OK|open_now|applied
 OK|close_now|applied
 OK|window|applied
-OK|alternate_days|applied
+OK|alternate_24h|applied
 OK|lock_days|applied
 ERR|parse
 ERR|ESP_ERR_INVALID_ARG
