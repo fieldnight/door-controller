@@ -8,12 +8,15 @@
 #include "app_config.h"
 #include "battery_monitor.h"
 #include "card_profiles.h"
+#include "dht22_sensor.h"
 #include "driver/uart.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nfc_payload.h"
+#include "passage_monitor.h"
+#include "passage_stats.h"
 #include "rfid_rc522.h"
 #include "rtc_ds3231.h"
 #include "schedule.h"
@@ -54,7 +57,10 @@ static void print_help(void)
     printf("  close                        Move servo to closed angle now\n");
     printf("  angle DEG                    Move servo to 0-180 degrees\n");
     printf("  rfid                         Read RC522 status and try one card/phone read\n");
+    printf("  passage                      Show TCRT sensor levels and passage counts\n");
+    printf("  stats                        Show boot/hourly passage stats\n");
     printf("  battery                      Read battery voltage from ADC divider\n");
+    printf("  dht                          Read DHT11 temperature/humidity now\n");
     printf("  health                       Show heap and task stack margins\n");
     printf("  payload WBEE|title|mode|start|end|repeat|phone_HH:MM\n");
     printf("\n");
@@ -252,29 +258,106 @@ static void handle_rfid(void)
     }
     printf("HCE payload read failed or not HCE: %s\n", esp_err_to_name(hce_result));
 
-    /* payload가 없을 때만 예비 물리 카드 UID 프로필을 확인합니다. */
     const card_profile_t *profile = card_profiles_find_by_uid(&uid);
     if (profile == NULL) {
-        printf("Fixed card profile: not registered.\n");
+        printf("No fixed card profile for UID %s. No servo or schedule action was applied.\n", uid_text);
         return;
     }
-
-    printf(
-        "Fixed card profile: title=\"%s\" mode=%s start=%02d:%02d end=%02d:%02d\n",
-        profile->title,
-        card_mode_name(profile->mode),
-        profile->start_hour,
-        profile->start_minute,
-        profile->end_hour,
-        profile->end_minute
-    );
 
     err = card_profiles_apply(profile);
-    if (err != ESP_OK) {
-        printf("Fixed card profile apply failed: %s\n", esp_err_to_name(err));
-        return;
+    printf(
+        "Fixed card profile applied: title=\"%s\" mode=%s result=%s\n",
+        profile->title,
+        card_mode_name(profile->mode),
+        esp_err_to_name(err)
+    );
+}
+
+static void handle_passage(void)
+{
+    passage_monitor_status_t status = {0};
+    passage_monitor_get_status(&status);
+
+    printf("Passage sensors:\n");
+    printf(
+        "  entrance sensor 1 GPIO%d: %d\n",
+        APP_ENTRANCE_SENSOR_1_GPIO,
+        status.entrance_sensor_1_level
+    );
+    printf(
+        "  entrance sensor 2 GPIO%d: %d\n",
+        APP_ENTRANCE_SENSOR_2_GPIO,
+        status.entrance_sensor_2_level
+    );
+    printf(
+        "  exit sensor 1 GPIO%d: %d\n",
+        APP_EXIT_SENSOR_1_GPIO,
+        status.exit_sensor_1_level
+    );
+    printf(
+        "  exit sensor 2 GPIO%d: %d\n",
+        APP_EXIT_SENSOR_2_GPIO,
+        status.exit_sensor_2_level
+    );
+    printf("Last passage: %s\n", passage_event_name(status.last_event));
+    printf("Counts:\n");
+    printf("  entrance in : %u\n", (unsigned)status.entrance_in_count);
+    printf("  entrance out: %u\n", (unsigned)status.entrance_out_count);
+    printf("  exit in     : %u\n", (unsigned)status.exit_in_count);
+    printf("  exit out    : %u\n", (unsigned)status.exit_out_count);
+    printf("Note: passage detection only counts movement. It does not move the servo.\n");
+}
+
+static void print_stats_counts(const char *label, const passage_stats_counts_t *counts)
+{
+    printf(
+        "%s entrance_in=%u entrance_out=%u exit_in=%u exit_out=%u\n",
+        label,
+        (unsigned)counts->entrance_in,
+        (unsigned)counts->entrance_out,
+        (unsigned)counts->exit_in,
+        (unsigned)counts->exit_out
+    );
+}
+
+static void handle_stats(void)
+{
+    passage_stats_snapshot_t snapshot = {0};
+    passage_stats_get_snapshot(&snapshot);
+
+    printf("Passage stats:\n");
+    printf("  hourly active: %s\n", snapshot.hourly_active ? "true" : "false");
+    print_stats_counts("  boot total:", &snapshot.boot_counts);
+    printf("  buckets: %u\n", (unsigned)snapshot.bucket_count);
+
+    for (size_t i = 0; i < snapshot.bucket_count; i++) {
+        const passage_stats_bucket_t *bucket = &snapshot.buckets[i];
+        if (!bucket->valid) {
+            continue;
+        }
+
+        char start_text[32] = {0};
+        char end_text[32] = {0};
+        rtc_datetime_to_string(&bucket->start, start_text, sizeof(start_text));
+        rtc_datetime_to_string(&bucket->end, end_text, sizeof(end_text));
+
+        printf(
+            "  bucket[%u] %s -> %s closed=%s sent=%s entrance_in=%u entrance_out=%u exit_in=%u exit_out=%u\n",
+            (unsigned)i,
+            start_text,
+            end_text,
+            bucket->closed ? "true" : "false",
+            bucket->sent_complete ? "true" : "false",
+            (unsigned)bucket->counts.entrance_in,
+            (unsigned)bucket->counts.entrance_out,
+            (unsigned)bucket->counts.exit_in,
+            (unsigned)bucket->counts.exit_out
+        );
     }
-    printf("Fixed card profile applied.\n");
+
+    if (!snapshot.hourly_active) {
+        printf("  note: hourly buckets start after the first phone time sync.\n");
+    }
 }
 
 static void handle_payload(const char *args)
@@ -311,6 +394,18 @@ static void handle_payload(const char *args)
     printf("Payload applied.\n");
 }
 
+static void handle_dht(void)
+{
+    dht22_reading_t reading = {0};
+    esp_err_t err = dht22_sensor_read(&reading);
+    if (err != ESP_OK) {
+        printf("DHT11 read failed: %s\n", esp_err_to_name(err));
+        return;
+    }
+
+    printf("DHT11: %.1f C, %.1f %%RH\n", reading.temperature_c, reading.humidity_percent);
+}
+
 static void dispatch_command(char *line)
 {
     /* 앞쪽 공백은 무시합니다. */
@@ -344,8 +439,14 @@ static void dispatch_command(char *line)
         handle_angle(line + 6);
     } else if (strcmp(line, "rfid") == 0) {
         handle_rfid();
+    } else if (strcmp(line, "passage") == 0) {
+        handle_passage();
+    } else if (strcmp(line, "stats") == 0) {
+        handle_stats();
     } else if (strcmp(line, "battery") == 0) {
         battery_monitor_print();
+    } else if (strcmp(line, "dht") == 0) {
+        handle_dht();
     } else if (strcmp(line, "health") == 0) {
         system_health_print();
     } else if (strncmp(line, "payload ", 8) == 0) {

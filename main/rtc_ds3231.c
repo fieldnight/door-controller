@@ -6,6 +6,8 @@
 #include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 /* DS3231 RTC 모듈은 I2C 주소 0x68을 사용합니다. */
 #define DS3231_ADDR          0x68
@@ -32,6 +34,20 @@ static const char *TAG = "rtc_ds3231";
  */
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_ds3231_dev = NULL;
+static SemaphoreHandle_t s_i2c_mutex = NULL;
+
+static bool lock_i2c(void)
+{
+    return s_i2c_mutex != NULL &&
+           xSemaphoreTake(s_i2c_mutex, pdMS_TO_TICKS(DS3231_I2C_TIMEOUT_MS)) == pdTRUE;
+}
+
+static void unlock_i2c(void)
+{
+    if (s_i2c_mutex != NULL) {
+        xSemaphoreGive(s_i2c_mutex);
+    }
+}
 
 static uint8_t dec_to_bcd(int value)
 {
@@ -96,6 +112,13 @@ esp_err_t rtc_ds3231_init(void)
      */
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_i2c_bus, &dev_config, &s_ds3231_dev), TAG, "i2c add DS3231 failed");
 
+    if (s_i2c_mutex == NULL) {
+        s_i2c_mutex = xSemaphoreCreateMutex();
+        if (s_i2c_mutex == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     /*
      * DS3231 제어 레지스터를 기본값 0x00으로 맞춥니다.
      * 배열 첫 바이트는 "쓸 레지스터 주소", 두 번째 바이트는 "쓸 값"입니다.
@@ -106,18 +129,31 @@ esp_err_t rtc_ds3231_init(void)
      * 실제로 DS3231에 2바이트를 보냅니다.
      * 여기서 실패하면 VCC/GND/SDA/SCL 배선 문제일 가능성이 큽니다.
      */
-    ESP_RETURN_ON_ERROR(
-        i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS),
-        TAG,
-        "write control failed"
-    );
+    if (!lock_i2c()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS);
+    unlock_i2c();
+    ESP_RETURN_ON_ERROR(err, TAG, "write control failed");
 
     /*
      * 백업 배터리가 없었던 새 RTC는 2000년 등 프로젝트 범위 밖의 값을 가질 수 있습니다.
      * 폰 payload는 시/분만 보내므로 날짜가 무효하면 상대 날짜 계산용 기준일을 한 번 넣습니다.
      */
     rtc_datetime_t current;
-    if (rtc_ds3231_get_time(&current) == ESP_OK && !rtc_datetime_is_valid(&current)) {
+    esp_err_t clock_read_err = rtc_ds3231_get_time(&current);
+    /*
+     * rtc_ds3231_get_time()은 I2C 전송은 성공했어도 RTC의 날짜가 프로젝트
+     * 범위 밖이면 ESP_ERR_INVALID_RESPONSE를 반환한다. 새 RTC(백업 배터리
+     * 미장착/방전 포함)는 보통 2000년으로 시작하므로, 이때 기준 시각을
+     * 기록해 두고 다음 NFC 카드의 휴대폰 시간으로 정확히 보정한다.
+     */
+    if (clock_read_err == ESP_ERR_INVALID_RESPONSE) {
+        ESP_LOGW(
+            TAG,
+            "RTC replied at I2C address 0x%02X, but its calendar is invalid (new module / flat backup battery likely). Writing baseline time.",
+            DS3231_ADDR
+        );
         const rtc_datetime_t baseline = {
             .year = 2024,
             .month = 1,
@@ -126,7 +162,13 @@ esp_err_t rtc_ds3231_init(void)
             .minute = 0,
             .second = 0,
         };
-        return rtc_ds3231_set_time(&baseline);
+        esp_err_t baseline_err = rtc_ds3231_set_time(&baseline);
+        if (baseline_err == ESP_OK) {
+            ESP_LOGI(TAG, "RTC baseline written. Present time will be corrected by the next phone NFC time APDU.");
+        } else {
+            ESP_LOGE(TAG, "RTC replied but baseline write failed: %s", esp_err_to_name(baseline_err));
+        }
+        return baseline_err;
     }
     return ESP_OK;
 }
@@ -152,11 +194,19 @@ esp_err_t rtc_ds3231_get_time(rtc_datetime_t *out_time)
      * i2c_master_transmit_receive()는 "먼저 주소를 보내고, 이어서 데이터를 읽는" 함수입니다.
      * DS3231 같은 레지스터 기반 센서에서 가장 흔하게 쓰는 읽기 방식입니다.
      */
-    ESP_RETURN_ON_ERROR(
-        i2c_master_transmit_receive(s_ds3231_dev, &reg, 1, data, sizeof(data), DS3231_I2C_TIMEOUT_MS),
-        TAG,
-        "read time failed"
+    if (!lock_i2c()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_transmit_receive(
+        s_ds3231_dev,
+        &reg,
+        1,
+        data,
+        sizeof(data),
+        DS3231_I2C_TIMEOUT_MS
     );
+    unlock_i2c();
+    ESP_RETURN_ON_ERROR(err, TAG, "read time failed");
 
     /* 초 레지스터의 최상위 비트는 시간 값이 아니므로 0x7F로 가리고 읽습니다. */
     out_time->second = bcd_to_dec(data[0] & 0x7F);
@@ -170,7 +220,20 @@ esp_err_t rtc_ds3231_get_time(rtc_datetime_t *out_time)
     out_time->year = 2000 + bcd_to_dec(data[6]);
 
     /* 말이 안 되는 시간이 읽혔다면 배선이나 RTC 데이터 이상으로 보고 에러를 반환합니다. */
-    return rtc_datetime_is_valid(out_time) ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+    if (!rtc_datetime_is_valid(out_time)) {
+        ESP_LOGW(
+            TAG,
+            "RTC I2C read completed but decoded calendar is invalid: %04d-%02d-%02d %02d:%02d:%02d",
+            out_time->year,
+            out_time->month,
+            out_time->day,
+            out_time->hour,
+            out_time->minute,
+            out_time->second
+        );
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
 }
 
 esp_err_t rtc_ds3231_set_time(const rtc_datetime_t *time)
@@ -218,7 +281,12 @@ esp_err_t rtc_ds3231_set_time(const rtc_datetime_t *time)
     };
 
     /* 변환한 시간 데이터를 DS3231에 씁니다. */
-    return i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS);
+    if (!lock_i2c()) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_transmit(s_ds3231_dev, data, sizeof(data), DS3231_I2C_TIMEOUT_MS);
+    unlock_i2c();
+    return err;
 }
 
 esp_err_t rtc_ds3231_set_clock(int hour, int minute)

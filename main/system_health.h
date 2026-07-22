@@ -9,6 +9,8 @@
 typedef enum {
     SYSTEM_TASK_SCHEDULE = 0,
     SYSTEM_TASK_RFID,
+    SYSTEM_TASK_PASSAGE,
+    SYSTEM_TASK_CLIMATE,
     SYSTEM_TASK_CONSOLE,
     SYSTEM_TASK_COUNT,
 } system_task_id_t;

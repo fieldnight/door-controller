@@ -6,6 +6,7 @@
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
 
+#if APP_BATTERY_MONITOR_ENABLED
 static const char *TAG = "battery";
 
 static adc_oneshot_unit_handle_t s_adc_handle;
@@ -83,6 +84,7 @@ static int adc_mv_to_battery_mv(int adc_mv)
 
     return (adc_mv * (top + bottom)) / bottom;
 }
+#endif
 
 esp_err_t battery_monitor_init(void)
 {
