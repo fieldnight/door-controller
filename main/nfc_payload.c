@@ -4,11 +4,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include "esp_check.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "passage_monitor.h"
 #include "rtc_ds3231.h"
 #include "schedule.h"
 #include "servo_sg90.h"
 
 #define NFC_PAYLOAD_FIELD_COUNT 7
+
+static const char *TAG = "nfc_payload";
+
+typedef struct {
+    bool enabled;
+    nfc_payload_mode_t mode;
+    char count_target[NFC_PAYLOAD_COUNT_TARGET_MAX_LEN];
+    int count_threshold;
+} active_count_rule_t;
+
+static active_count_rule_t s_active_count_rule;
+static portMUX_TYPE s_active_count_rule_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static bool parse_hhmm(const char *text, int *out_hour, int *out_minute)
 {
@@ -39,6 +54,133 @@ static bool parse_positive_int(const char *text, int *out_value)
     }
     *out_value = (int)value;
     return true;
+}
+
+static bool parse_count_threshold(const char *text, int *out_value)
+{
+    if (text == NULL || text[0] == '\0' || out_value == NULL) {
+        return false;
+    }
+    char *end = NULL;
+    long value = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || value <= 0 || value > 999999) {
+        return false;
+    }
+    *out_value = (int)value;
+    return true;
+}
+
+static bool is_count_target(const char *text)
+{
+    return text != NULL &&
+           (strcmp(text, "entrance_in") == 0 ||
+            strcmp(text, "entrance_out") == 0 ||
+            strcmp(text, "exit_in") == 0 ||
+            strcmp(text, "exit_out") == 0);
+}
+
+static bool is_count_limit_mode(nfc_payload_mode_t mode)
+{
+    return mode == NFC_PAYLOAD_MODE_ACTIVITY_BOOST ||
+           mode == NFC_PAYLOAD_MODE_OVERPOLLINATION_GUARD ||
+           mode == NFC_PAYLOAD_MODE_RETURN_LIMIT;
+}
+
+static uint32_t count_value_for_target(
+    const passage_monitor_status_t *status,
+    const char *target
+)
+{
+    if (strcmp(target, "entrance_in") == 0) {
+        return status->entrance_in_count;
+    }
+    if (strcmp(target, "entrance_out") == 0) {
+        return status->entrance_out_count;
+    }
+    if (strcmp(target, "exit_in") == 0) {
+        return status->exit_in_count;
+    }
+    if (strcmp(target, "exit_out") == 0) {
+        return status->exit_out_count;
+    }
+    return 0;
+}
+
+static void set_active_count_rule(const nfc_payload_t *payload)
+{
+    taskENTER_CRITICAL(&s_active_count_rule_lock);
+    s_active_count_rule.enabled = true;
+    s_active_count_rule.mode = payload->mode;
+    snprintf(
+        s_active_count_rule.count_target,
+        sizeof(s_active_count_rule.count_target),
+        "%s",
+        payload->count_target
+    );
+    s_active_count_rule.count_threshold = payload->count_threshold;
+    taskEXIT_CRITICAL(&s_active_count_rule_lock);
+}
+
+static void clear_active_count_rule(void)
+{
+    taskENTER_CRITICAL(&s_active_count_rule_lock);
+    memset(&s_active_count_rule, 0, sizeof(s_active_count_rule));
+    taskEXIT_CRITICAL(&s_active_count_rule_lock);
+}
+
+static esp_err_t apply_count_rule(const active_count_rule_t *rule)
+{
+    passage_monitor_status_t status = {0};
+    passage_monitor_get_status(&status);
+    uint32_t count = count_value_for_target(&status, rule->count_target);
+
+    /*
+     * One servo plate controls both holes:
+     * - left hole  = exit
+     * - right hole = entrance
+     * We only choose one of three servo positions here: open, close entrance,
+     * or close exit. The angle values live in app_config.h for field tuning.
+     */
+    switch (rule->mode) {
+    case NFC_PAYLOAD_MODE_ACTIVITY_BOOST:
+        ESP_LOGI(
+            TAG,
+            "activity rule: exit target=%s count=%u threshold=%d",
+            rule->count_target,
+            (unsigned)count,
+            rule->count_threshold
+        );
+        return count < (uint32_t)rule->count_threshold
+            ? servo_sg90_close_entrance()
+            : servo_sg90_open();
+
+    case NFC_PAYLOAD_MODE_OVERPOLLINATION_GUARD:
+        ESP_LOGI(
+            TAG,
+            "overpollination rule: exit target=%s count=%u threshold=%d",
+            rule->count_target,
+            (unsigned)count,
+            rule->count_threshold
+        );
+        return count >= (uint32_t)rule->count_threshold
+            ? servo_sg90_close_exit()
+            : servo_sg90_open();
+
+    case NFC_PAYLOAD_MODE_RETURN_LIMIT:
+        ESP_LOGI(
+            TAG,
+            "return limit rule: entrance target=%s count=%u threshold=%d",
+            rule->count_target,
+            (unsigned)count,
+            rule->count_threshold
+        );
+        return count >= (uint32_t)rule->count_threshold
+            ? servo_sg90_close_entrance()
+            : servo_sg90_open();
+
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
 }
 
 static bool parse_repeat(const char *text, bool default_value, bool *out_repeat)
@@ -80,6 +222,14 @@ static esp_err_t parse_mode(const char *text, nfc_payload_mode_t *out_mode)
         *out_mode = NFC_PAYLOAD_MODE_ALTERNATE_24H;
     } else if (strcmp(text, "lock_days") == 0) {
         *out_mode = NFC_PAYLOAD_MODE_LOCK_DAYS;
+    } else if (strcmp(text, "count_status") == 0) {
+        *out_mode = NFC_PAYLOAD_MODE_COUNT_STATUS;
+    } else if (strcmp(text, "activity_boost") == 0) {
+        *out_mode = NFC_PAYLOAD_MODE_ACTIVITY_BOOST;
+    } else if (strcmp(text, "overpollination_guard") == 0) {
+        *out_mode = NFC_PAYLOAD_MODE_OVERPOLLINATION_GUARD;
+    } else if (strcmp(text, "return_limit") == 0) {
+        *out_mode = NFC_PAYLOAD_MODE_RETURN_LIMIT;
     } else {
         return ESP_ERR_INVALID_ARG;
     }
@@ -138,6 +288,17 @@ esp_err_t nfc_payload_parse(const char *text, nfc_payload_t *out_payload)
     switch (out_payload->mode) {
     case NFC_PAYLOAD_MODE_OPEN_NOW:
     case NFC_PAYLOAD_MODE_CLOSE_NOW:
+    case NFC_PAYLOAD_MODE_COUNT_STATUS:
+        return ESP_OK;
+
+    case NFC_PAYLOAD_MODE_ACTIVITY_BOOST:
+    case NFC_PAYLOAD_MODE_OVERPOLLINATION_GUARD:
+    case NFC_PAYLOAD_MODE_RETURN_LIMIT:
+        if (!is_count_target(fields[3]) ||
+            !parse_count_threshold(fields[4], &out_payload->count_threshold)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        snprintf(out_payload->count_target, sizeof(out_payload->count_target), "%s", fields[3]);
         return ESP_OK;
 
     case NFC_PAYLOAD_MODE_OPEN_AT:
@@ -176,27 +337,17 @@ esp_err_t nfc_payload_parse(const char *text, nfc_payload_t *out_payload)
         return ESP_OK;
     }
 
-    if (!parse_hhmm(fields[6], &out_payload->phone_hour, &out_payload->phone_minute)) {
-        return ESP_ERR_INVALID_ARG;
+    /*
+     * Phone time now comes from the dedicated HCE 0x54 APDU. Keep accepting
+     * the seventh field only for legacy cards, but do not require it.
+     */
+    if (fields[6][0] != '\0') {
+        if (!parse_hhmm(fields[6], &out_payload->phone_hour, &out_payload->phone_minute)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        out_payload->has_phone_time = true;
     }
-    out_payload->has_phone_time = true;
     return ESP_OK;
-}
-
-static esp_err_t sync_phone_clock_and_read_now(
-    const nfc_payload_t *payload,
-    rtc_datetime_t *out_now
-)
-{
-    if (!payload->has_phone_time) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    ESP_RETURN_ON_ERROR(
-        rtc_ds3231_set_clock(payload->phone_hour, payload->phone_minute),
-        "nfc_payload",
-        "RTC clock sync failed"
-    );
-    return rtc_ds3231_get_time(out_now);
 }
 
 esp_err_t nfc_payload_apply(const nfc_payload_t *payload)
@@ -205,23 +356,43 @@ esp_err_t nfc_payload_apply(const nfc_payload_t *payload)
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* 통계 카드는 조회 전용이다. 기존 문 스케줄·서보 위치·활성 규칙을 절대 변경하지 않는다. */
+    if (payload->mode == NFC_PAYLOAD_MODE_COUNT_STATUS) {
+        return ESP_OK;
+    }
+
+    /* 새 제어 카드는 기존 시간성 카드·농약 방제·카운트 규칙을 완전히 교체한다. */
+    schedule_disable();
+    clear_active_count_rule();
+
     if (payload->mode == NFC_PAYLOAD_MODE_OPEN_NOW) {
         return servo_sg90_open();
     }
     if (payload->mode == NFC_PAYLOAD_MODE_CLOSE_NOW) {
         return servo_sg90_close();
     }
+    if (is_count_limit_mode(payload->mode)) {
+        set_active_count_rule(payload);
+        ESP_LOGI(
+            TAG,
+            "bee count rule activated: mode=%s target=%s threshold=%d",
+            nfc_payload_mode_name(payload->mode),
+            payload->count_target,
+            payload->count_threshold
+        );
+        return nfc_payload_apply_active_count_rule();
+    }
 
     rtc_datetime_t now;
     esp_err_t err;
 
-    if (payload->mode == NFC_PAYLOAD_MODE_OPEN_AT ||
-        payload->mode == NFC_PAYLOAD_MODE_CLOSE_AT ||
-        payload->mode == NFC_PAYLOAD_MODE_WINDOW) {
-        err = sync_phone_clock_and_read_now(payload, &now);
-    } else {
-        err = rtc_ds3231_get_time(&now);
-    }
+    /*
+     * app_main already requests the phone time using the separate HCE APDU
+     * (INS 0x54) before this function is called. The seventh payload field is
+     * intentionally empty now, so every time-based mode reads that calibrated
+     * RTC directly instead of requiring legacy payload time data.
+     */
+    err = rtc_ds3231_get_time(&now);
     if (err != ESP_OK || !rtc_datetime_is_valid(&now)) {
         return err == ESP_OK ? ESP_ERR_INVALID_STATE : err;
     }
@@ -286,6 +457,20 @@ esp_err_t nfc_payload_apply(const nfc_payload_t *payload)
     }
 }
 
+esp_err_t nfc_payload_apply_active_count_rule(void)
+{
+    active_count_rule_t rule = {0};
+
+    taskENTER_CRITICAL(&s_active_count_rule_lock);
+    rule = s_active_count_rule;
+    taskEXIT_CRITICAL(&s_active_count_rule_lock);
+
+    if (!rule.enabled) {
+        return ESP_OK;
+    }
+    return apply_count_rule(&rule);
+}
+
 const char *nfc_payload_mode_name(nfc_payload_mode_t mode)
 {
     switch (mode) {
@@ -303,6 +488,14 @@ const char *nfc_payload_mode_name(nfc_payload_mode_t mode)
         return "alternate_24h";
     case NFC_PAYLOAD_MODE_LOCK_DAYS:
         return "lock_days";
+    case NFC_PAYLOAD_MODE_COUNT_STATUS:
+        return "count_status";
+    case NFC_PAYLOAD_MODE_ACTIVITY_BOOST:
+        return "activity_boost";
+    case NFC_PAYLOAD_MODE_OVERPOLLINATION_GUARD:
+        return "overpollination_guard";
+    case NFC_PAYLOAD_MODE_RETURN_LIMIT:
+        return "return_limit";
     default:
         return "unknown";
     }

@@ -26,12 +26,14 @@ esp_err_t rfid_rc522_poll(rfid_uid_t *out_uid);
 
 /* Android HCE 폰에 SELECT AID APDU를 보내고, 폰이 응답한 payload 문자열을 읽습니다. */
 esp_err_t rfid_rc522_read_hce_payload(char *buffer, size_t buffer_len);
+esp_err_t rfid_rc522_read_hce_phone_time(char *buffer, size_t buffer_len);
 
 /*
  * Android HCE 폰에 ESP32 처리 결과를 다시 보냅니다.
  * 예: OK|window|scheduled 또는 ERR|rtc_missing
  */
 esp_err_t rfid_rc522_send_hce_result(const char *result_text);
+esp_err_t rfid_rc522_send_hce_stats(const char *stats_text);
 
 /* UID 바이트 배열을 "AA:BB:CC:DD" 같은 사람이 읽기 쉬운 문자열로 바꿉니다. */
 void rfid_uid_to_string(const rfid_uid_t *uid, char *buffer, size_t buffer_len);

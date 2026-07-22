@@ -7,6 +7,7 @@
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -53,11 +54,54 @@ static const uint8_t WBEE_HCE_AID[] = {0xF0, 0x57, 0x42, 0x45, 0x45};
 /* ESP32가 폰으로 처리 결과를 되돌려줄 때 쓰는 임시 전용 APDU INS 값입니다. */
 #define WBEE_APDU_CLA           0x80
 #define WBEE_APDU_INS_RESULT    0x52
-#define WBEE_RESULT_MAX_LEN     48
+#define WBEE_APDU_INS_STATS     0x53
+#define WBEE_APDU_INS_TIME      0x54
+#define WBEE_RESULT_MAX_LEN     96
+#define WBEE_STATS_MAX_LEN      96
+#define WBEE_TIME_MAX_LEN       16
+#define WBEE_STATS_FRAGMENT_TEXT_MAX 56
+#define WBEE_STATS_FRAGMENT_DATA_MAX 45
+#define WBEE_STATS_FRAGMENT_RETRY_COUNT 2
+
+/*
+ * REQA 폴링은 카드가 없을 때도 계속 반복되므로 짧게 끝낸다. 반면 Android
+ * HCE는 앱 프로세스가 APDU를 처리할 시간이 필요하므로 ISO-DEP 교환에만
+ * 약 55 ms를 허용한다. (현재 prescaler 설정 기준)
+ */
+#define RC522_TIMER_RELOAD_POLL 30
+#define RC522_TIMER_RELOAD_HCE  240
+#define RC522_POLL_WAIT_US      20000
+#define RC522_HCE_WAIT_US       150000
 
 static const char *TAG = "rfid_rc522";
 /* SPI 장치 핸들입니다. RC522와 통신할 때 이 핸들을 계속 사용합니다. */
 static spi_device_handle_t s_spi = NULL;
+static uint8_t s_next_hce_i_block_pcb = 0x02;
+static bool s_hce_exchange_active = false;
+
+static esp_err_t rc522_write_reg(uint8_t reg, uint8_t value);
+
+static esp_err_t rc522_set_response_timeout(uint16_t reload)
+{
+    ESP_RETURN_ON_ERROR(
+        rc522_write_reg(RC522_REG_T_RELOAD_L, (uint8_t)(reload & 0xFF)),
+        TAG,
+        "timer reload low failed"
+    );
+    return rc522_write_reg(RC522_REG_T_RELOAD_H, (uint8_t)(reload >> 8));
+}
+
+static void rc522_reset_hce_block_sequence(void)
+{
+    s_next_hce_i_block_pcb = 0x02;
+}
+
+static uint8_t rc522_take_next_hce_i_block_pcb(void)
+{
+    uint8_t pcb = s_next_hce_i_block_pcb;
+    s_next_hce_i_block_pcb = (s_next_hce_i_block_pcb == 0x02) ? 0x03 : 0x02;
+    return pcb;
+}
 
 static esp_err_t rc522_write_reg(uint8_t reg, uint8_t value)
 {
@@ -203,22 +247,50 @@ static esp_err_t rc522_transceive(
     ESP_RETURN_ON_ERROR(rc522_set_bits(RC522_REG_BIT_FRAMING, 0x80), TAG, "start send failed");
 
     /* 카드 응답이 올 때까지 잠깐 기다립니다. */
+    const int64_t wait_us = s_hce_exchange_active ? RC522_HCE_WAIT_US : RC522_POLL_WAIT_US;
+    const int64_t deadline_us = esp_timer_get_time() + wait_us;
     uint8_t irq = 0;
-    for (int i = 0; i < 50; i++) {
+    bool received_response = false;
+    while (esp_timer_get_time() < deadline_us) {
         ESP_RETURN_ON_ERROR(rc522_read_reg(RC522_REG_COM_IRQ, &irq), TAG, "read irq failed");
         /* RxIRq 또는 IdleIRq가 켜지면 응답이 왔다고 봅니다. */
-        if (irq & 0x30) { /* RxIRq or IdleIRq */
+        if (irq & 0x20) { /* RxIRq: actual received bytes */
+            received_response = true;
             break;
         }
         /* TimerIRq가 켜지면 응답이 없어서 타임아웃입니다. */
         if (irq & 0x01) {
+            if (s_hce_exchange_active) {
+                ESP_LOGW(
+                    TAG,
+                    "HCE APDU response timeout after about 120 ms; no RxIRq/FIFO response arrived from phone"
+                );
+            }
             return ESP_ERR_TIMEOUT;
         }
-        vTaskDelay(pdMS_TO_TICKS(1));
+        /* IDF 기본 tick이 10 ms인 보드에서도 실제로 양보하도록 1 tick을 기다린다. */
+        vTaskDelay(1);
     }
 
     /* 전송 시작 비트를 끕니다. */
     ESP_RETURN_ON_ERROR(rc522_clear_bits(RC522_REG_BIT_FRAMING, 0x80), TAG, "stop send failed");
+
+    if (!received_response) {
+        if (s_hce_exchange_active) {
+            uint8_t error = 0;
+            uint8_t fifo_level = 0;
+            (void)rc522_read_reg(RC522_REG_ERROR, &error);
+            (void)rc522_read_reg(RC522_REG_FIFO_LEVEL, &fifo_level);
+            ESP_LOGW(
+                TAG,
+                "HCE APDU ended without RxIRq: ComIrq=0x%02X ErrorReg=0x%02X FIFO=%u",
+                irq,
+                error,
+                (unsigned)fifo_level
+            );
+        }
+        return ESP_ERR_TIMEOUT;
+    }
 
     /* 통신 에러 상태를 확인합니다. */
     uint8_t error = 0;
@@ -277,8 +349,21 @@ static esp_err_t rc522_transceive_with_crc(
     frame[send_len + 1] = crc[1];
 
     /* CRC까지 포함한 프레임을 카드/폰에 전송합니다. */
+    ESP_RETURN_ON_ERROR(
+        rc522_set_response_timeout(RC522_TIMER_RELOAD_HCE),
+        TAG,
+        "set HCE response timeout failed"
+    );
+    s_hce_exchange_active = true;
     uint8_t valid_bits = 0;
-    return rc522_transceive(frame, send_len + 2, 0, back_data, back_len, &valid_bits);
+    esp_err_t err = rc522_transceive(frame, send_len + 2, 0, back_data, back_len, &valid_bits);
+    s_hce_exchange_active = false;
+
+    esp_err_t restore_err = rc522_set_response_timeout(RC522_TIMER_RELOAD_POLL);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return restore_err;
 }
 
 static esp_err_t rc522_rats(uint8_t *ats, size_t *ats_len)
@@ -325,7 +410,7 @@ static esp_err_t rc522_select_wbee_aid(uint8_t *response, size_t *response_len)
      * 여기서는 가장 단순한 I-Block PCB 0x02를 사용합니다.
      */
     uint8_t frame[32] = {
-        0x02, /* I-Block PCB */
+        rc522_take_next_hce_i_block_pcb(), /* I-Block PCB */
         0x00, /* CLA */
         0xA4, /* INS = SELECT */
         0x04, /* P1 = select by name */
@@ -340,6 +425,66 @@ static esp_err_t rc522_select_wbee_aid(uint8_t *response, size_t *response_len)
     };
 
     return rc522_transceive_with_crc(frame, 7 + sizeof(WBEE_HCE_AID), response, response_len);
+}
+
+static esp_err_t parse_hce_text_response(
+    uint8_t *response,
+    size_t response_len,
+    char *buffer,
+    size_t buffer_len,
+    const char *label
+)
+{
+    if (response == NULL || buffer == NULL || buffer_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    buffer[0] = '\0';
+
+    rc522_strip_crc_if_present(response, &response_len);
+    ESP_LOG_BUFFER_HEXDUMP(TAG, response, response_len, ESP_LOG_DEBUG);
+
+    if (response_len < 3) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    uint8_t pcb = response[0];
+    bool chaining = (pcb & 0x10) != 0;
+    if (chaining) {
+        ESP_LOGW(TAG, "%s response uses chaining; this experimental reader supports one block only", label);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    size_t inf_offset = 1;
+    if ((pcb & 0x08) != 0) {
+        inf_offset++;
+    }
+    if ((pcb & 0x04) != 0) {
+        inf_offset++;
+    }
+    if (response_len <= inf_offset) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    size_t inf_len = response_len - inf_offset;
+    if (inf_len < 2) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    uint8_t sw1 = response[inf_offset + inf_len - 2];
+    uint8_t sw2 = response[inf_offset + inf_len - 1];
+    if (sw1 != 0x90 || sw2 != 0x00) {
+        ESP_LOGW(TAG, "%s returned SW=%02X%02X", label, sw1, sw2);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    size_t payload_len = inf_len - 2;
+    if (payload_len >= buffer_len) {
+        payload_len = buffer_len - 1;
+    }
+    memcpy(buffer, &response[inf_offset], payload_len);
+    buffer[payload_len] = '\0';
+
+    return payload_len > 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 static esp_err_t rc522_send_wbee_result_apdu(const char *result_text, uint8_t *response, size_t *response_len)
@@ -367,8 +512,8 @@ static esp_err_t rc522_send_wbee_result_apdu(const char *result_text, uint8_t *r
         return ESP_ERR_INVALID_SIZE;
     }
 
-    uint8_t frame[64] = {
-        0x03, /* I-Block PCB, SELECT 다음 블록 번호 */
+    uint8_t frame[128] = {
+        rc522_take_next_hce_i_block_pcb(), /* I-Block PCB */
         WBEE_APDU_CLA,
         WBEE_APDU_INS_RESULT,
         0x00, /* P1 */
@@ -378,6 +523,67 @@ static esp_err_t rc522_send_wbee_result_apdu(const char *result_text, uint8_t *r
     memcpy(&frame[6], result_text, result_len);
 
     return rc522_transceive_with_crc(frame, 6 + result_len, response, response_len);
+}
+
+static esp_err_t rc522_send_wbee_stats_apdu(const char *stats_text, uint8_t *response, size_t *response_len)
+{
+    /*
+     * ESP32 -> Android HCE passage stats APDU.
+     *
+     * APDU:
+     *   80 53 00 00 Lc stats_text
+     *
+     * stats_text examples:
+     *   ST|BOOT|D=ESP32AABBCCDDEE|1,2,3,4
+     *   ST|B|D=ESP32AABBCCDDEE|202607191539|202607191600|0|1,2,3,4
+     */
+    if (stats_text == NULL || response == NULL || response_len == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t stats_len = strnlen(stats_text, WBEE_STATS_MAX_LEN + 1);
+    if (stats_len == 0 || stats_len > WBEE_STATS_MAX_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t frame[128] = {
+        rc522_take_next_hce_i_block_pcb(), /* I-Block PCB */
+        WBEE_APDU_CLA,
+        WBEE_APDU_INS_STATS,
+        0x00, /* P1 */
+        0x00, /* P2 */
+        (uint8_t)stats_len,
+    };
+    memcpy(&frame[6], stats_text, stats_len);
+
+    return rc522_transceive_with_crc(frame, 6 + stats_len, response, response_len);
+}
+
+static esp_err_t rc522_send_wbee_time_request_apdu(uint8_t *response, size_t *response_len)
+{
+    /*
+     * ESP32 -> Android HCE phone time request APDU.
+     *
+     * APDU:
+     *   80 54 00 00 00
+     *
+     * The Android HCE service responds with:
+     *   YYYY-MM-DD-HH:MM 90 00
+     */
+    if (response == NULL || response_len == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t frame[] = {
+        rc522_take_next_hce_i_block_pcb(), /* I-Block PCB */
+        WBEE_APDU_CLA,
+        WBEE_APDU_INS_TIME,
+        0x00, /* P1 */
+        0x00, /* P2 */
+        0x00, /* Le */
+    };
+
+    return rc522_transceive_with_crc(frame, sizeof(frame), response, response_len);
 }
 
 esp_err_t rfid_rc522_init(void)
@@ -427,8 +633,11 @@ esp_err_t rfid_rc522_init(void)
     ESP_RETURN_ON_ERROR(rc522_reset(), TAG, "reset failed");
     ESP_RETURN_ON_ERROR(rc522_write_reg(RC522_REG_T_MODE, 0x8D), TAG, "timer mode failed");
     ESP_RETURN_ON_ERROR(rc522_write_reg(RC522_REG_T_PRESCALER, 0x3E), TAG, "timer prescaler failed");
-    ESP_RETURN_ON_ERROR(rc522_write_reg(RC522_REG_T_RELOAD_L, 30), TAG, "timer reload low failed");
-    ESP_RETURN_ON_ERROR(rc522_write_reg(RC522_REG_T_RELOAD_H, 0), TAG, "timer reload high failed");
+    ESP_RETURN_ON_ERROR(
+        rc522_set_response_timeout(RC522_TIMER_RELOAD_POLL),
+        TAG,
+        "set poll response timeout failed"
+    );
     ESP_RETURN_ON_ERROR(rc522_write_reg(RC522_REG_TX_ASK, 0x40), TAG, "tx ask failed");
     ESP_RETURN_ON_ERROR(rc522_write_reg(RC522_REG_MODE, 0x3D), TAG, "mode failed");
     ESP_RETURN_ON_ERROR(rc522_antenna_on(), TAG, "antenna on failed");
@@ -532,18 +741,39 @@ esp_err_t rfid_rc522_read_hce_payload(char *buffer, size_t buffer_len)
      */
     uint8_t ats[32] = {0};
     size_t ats_len = sizeof(ats);
-    ESP_RETURN_ON_ERROR(rc522_rats(ats, &ats_len), TAG, "RATS failed");
+    ESP_LOGI(TAG, "HCE step 1/5: requesting ISO-DEP ATS");
+    esp_err_t rats_err = rc522_rats(ats, &ats_len);
+    if (rats_err != ESP_OK) {
+        ESP_LOGW(TAG, "HCE step 1/5 failed (RATS/ATS): %s", esp_err_to_name(rats_err));
+        return rats_err;
+    }
     rc522_strip_crc_if_present(ats, &ats_len);
     ESP_LOGI(TAG, "HCE ATS received, len=%u", (unsigned)ats_len);
 
     /* Android HCE 앱 AID를 SELECT하고 응답을 받습니다. */
+    rc522_reset_hce_block_sequence();
     uint8_t response[128] = {0};
     size_t response_len = sizeof(response);
-    ESP_RETURN_ON_ERROR(rc522_select_wbee_aid(response, &response_len), TAG, "SELECT AID failed");
+    ESP_LOGI(TAG, "HCE step 2/5: selecting OurBee AID and requesting card payload");
+    esp_err_t select_err = rc522_select_wbee_aid(response, &response_len);
+    if (select_err != ESP_OK) {
+        ESP_LOGW(
+            TAG,
+            "HCE SELECT AID transport failed: %s (response_len=%u)",
+            esp_err_to_name(select_err),
+            (unsigned)response_len
+        );
+        if (response_len > 0 && response_len <= sizeof(response)) {
+            ESP_LOG_BUFFER_HEXDUMP(TAG, response, response_len, ESP_LOG_WARN);
+        }
+        return select_err;
+    }
     rc522_strip_crc_if_present(response, &response_len);
-    ESP_LOG_BUFFER_HEXDUMP(TAG, response, response_len, ESP_LOG_DEBUG);
+    ESP_LOGI(TAG, "HCE SELECT response received, len=%u", (unsigned)response_len);
+    ESP_LOG_BUFFER_HEXDUMP(TAG, response, response_len, ESP_LOG_INFO);
 
     if (response_len < 3) {
+        ESP_LOGW(TAG, "HCE SELECT response is too short for an ISO-DEP payload");
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -566,10 +796,12 @@ esp_err_t rfid_rc522_read_hce_payload(char *buffer, size_t buffer_len)
         inf_offset++;
     }
     if (response_len <= inf_offset) {
+        ESP_LOGW(TAG, "HCE SELECT response has no INF bytes (pcb=%02X)", pcb);
         return ESP_ERR_INVALID_RESPONSE;
     }
     size_t inf_len = response_len - inf_offset;
     if (inf_len < 2) {
+        ESP_LOGW(TAG, "HCE SELECT INF is too short for status words (pcb=%02X inf_len=%u)", pcb, (unsigned)inf_len);
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -590,6 +822,29 @@ esp_err_t rfid_rc522_read_hce_payload(char *buffer, size_t buffer_len)
     buffer[payload_len] = '\0';
 
     return payload_len > 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t rfid_rc522_read_hce_phone_time(char *buffer, size_t buffer_len)
+{
+    if (buffer == NULL || buffer_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    buffer[0] = '\0';
+
+    uint8_t response[64] = {0};
+    size_t response_len = sizeof(response);
+    ESP_LOGI(TAG, "HCE step 3/5: requesting phone time APDU");
+    ESP_RETURN_ON_ERROR(
+        rc522_send_wbee_time_request_apdu(response, &response_len),
+        TAG,
+        "phone time APDU failed"
+    );
+
+    esp_err_t err = parse_hce_text_response(response, response_len, buffer, buffer_len, "HCE phone time");
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "HCE phone time received: %s", buffer);
+    }
+    return err;
 }
 
 esp_err_t rfid_rc522_send_hce_result(const char *result_text)
@@ -638,6 +893,88 @@ esp_err_t rfid_rc522_send_hce_result(const char *result_text)
     }
 
     ESP_LOGI(TAG, "HCE result reported to phone: %s", result_text);
+    return ESP_OK;
+}
+
+esp_err_t rfid_rc522_send_hce_stats(const char *stats_text)
+{
+    if (stats_text == NULL || stats_text[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t stats_len = strnlen(stats_text, WBEE_STATS_MAX_LEN + 1);
+    if (stats_len > WBEE_STATS_MAX_LEN) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    static uint8_t message_id = 0;
+    message_id++;
+    size_t part_count = (stats_len + WBEE_STATS_FRAGMENT_DATA_MAX - 1) / WBEE_STATS_FRAGMENT_DATA_MAX;
+
+    for (size_t part = 0; part < part_count; part++) {
+        size_t offset = part * WBEE_STATS_FRAGMENT_DATA_MAX;
+        size_t chunk_len = stats_len - offset;
+        if (chunk_len > WBEE_STATS_FRAGMENT_DATA_MAX) {
+            chunk_len = WBEE_STATS_FRAGMENT_DATA_MAX;
+        }
+
+        char fragment[WBEE_STATS_FRAGMENT_TEXT_MAX + 1] = {0};
+        int prefix_len = snprintf(
+            fragment,
+            sizeof(fragment),
+            "SF|%02X|%02u|%u|",
+            message_id,
+            (unsigned)part,
+            part + 1 == part_count ? 1U : 0U
+        );
+        if (prefix_len < 0 || (size_t)prefix_len + chunk_len > WBEE_STATS_FRAGMENT_TEXT_MAX) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        memcpy(fragment + prefix_len, stats_text + offset, chunk_len);
+
+        esp_err_t fragment_err = ESP_ERR_INVALID_RESPONSE;
+        bool acknowledged = false;
+        for (int attempt = 0; attempt < WBEE_STATS_FRAGMENT_RETRY_COUNT; attempt++) {
+            uint8_t response[32] = {0};
+            size_t response_len = sizeof(response);
+            fragment_err = rc522_send_wbee_stats_apdu(fragment, response, &response_len);
+            if (fragment_err == ESP_OK) {
+                rc522_strip_crc_if_present(response, &response_len);
+                size_t inf_offset = 1;
+                if (response_len >= 1) {
+                    uint8_t pcb = response[0];
+                    if ((pcb & 0x08) != 0) inf_offset++;
+                    if ((pcb & 0x04) != 0) inf_offset++;
+                }
+                acknowledged = response_len >= inf_offset + 2 &&
+                    response[inf_offset] == 0x90 && response[inf_offset + 1] == 0x00;
+                if (!acknowledged) {
+                    fragment_err = ESP_ERR_INVALID_RESPONSE;
+                }
+            }
+            if (acknowledged) {
+                break;
+            }
+            ESP_LOGW(
+                TAG,
+                "HCE stats fragment retry: id=%02X part=%u attempt=%d result=%s",
+                message_id,
+                (unsigned)part,
+                attempt + 1,
+                esp_err_to_name(fragment_err)
+            );
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (!acknowledged) {
+            return fragment_err;
+        }
+        /* Android HCE가 다음 APDU를 처리할 시간을 주어 프레임을 과하게 밀어 넣지 않는다. */
+        if (part + 1 < part_count) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+
+    ESP_LOGI(TAG, "HCE stats delivered: id=%02X parts=%u text=%s", message_id, (unsigned)part_count, stats_text);
     return ESP_OK;
 }
 
