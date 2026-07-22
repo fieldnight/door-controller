@@ -3,11 +3,16 @@ idf_component_register(
         "app_main.c"
         "app_config.c"
         "battery_monitor.c"
+        "climate_stats.c"
+        "device_identity.c"
+        "dht22_sensor.c"
         "rtc_ds3231.c"
         "servo_sg90.c"
         "rfid_rc522.c"
         "card_profiles.c"
         "nfc_payload.c"
+        "passage_monitor.c"
+        "passage_stats.c"
         "schedule.c"
         "system_health.c"
         "console_commands.c"
@@ -17,8 +22,10 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_i2c
         esp_driver_ledc
+        esp_driver_rmt
         esp_driver_spi
         esp_driver_uart
         esp_adc
+        esp_timer
         nvs_flash
 )
